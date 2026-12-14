@@ -72,7 +72,7 @@ table{width:100%;border-collapse:collapse;font-size:.8rem;text-align:center}th{c
 </head>
 <body>
 <main>
-<div class="top"><h1>שוק ההון שלי</h1><span class="ver">V9</span></div>
+<div class="top"><h1>שוק ההון שלי</h1><span class="ver">V10</span></div>
 
 <div id="alerts"></div>
 
@@ -444,7 +444,7 @@ $('found').onclick=e=>{const b=e.target.closest('[data-c]');if(!b)return;const c
 async function fetchOne(sym,name){
   const all=store.get('extra',{}),old=all[sym];
   if(old&&Date.now()-old.when<15*60e3)return old;
-  const j=await (await fetch('https://api.twelvedata.com/time_series?interval=1day&outputsize=370&symbol='+encodeURIComponent(sym)+'&apikey='+encodeURIComponent(store.get('tdkey','')))).json();
+  const j=await (await fetch('https://api.twelvedata.com/time_series?interval=1day&outputsize=370&symbol='+encodeURIComponent(sym)+'&apikey='+encodeURIComponent(store.get('tdkey','')),{signal:AbortSignal.timeout(15000)})).json();
   if(!j.values)throw new Error(j.message||'אין נתונים');
   const d={name,values:j.values,when:Date.now()},now=store.get('extra',{});now[sym]=d;store.set('extra',now);return d;
 }
@@ -540,7 +540,7 @@ const DOMAINS=['boi.org.il','tase.co.il','cbs.gov.il','isa.gov.il','gov.il','fed
 let sources=[];
 async function research(q){
   const key=store.get('tvkey','');if(!key)return 'no search key; tell the user to add a Tavily key in the research card';
-  const r=await fetch('https://api.tavily.com/search',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+key},body:JSON.stringify({query:String(q).slice(0,300),search_depth:'advanced',max_results:6,include_domains:DOMAINS})});
+  const r=await fetch('https://api.tavily.com/search',{method:'POST',signal:AbortSignal.timeout(20000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+key},body:JSON.stringify({query:String(q).slice(0,300),search_depth:'advanced',max_results:6,include_domains:DOMAINS})});
   const j=await r.json();if(!r.ok||!j.results)return 'search failed: '+r.status;
   return j.results.map(x=>{if(/^https:\/\//.test(x.url)&&!sources.some(y=>y.url===x.url))sources.push({url:x.url,title:x.title||x.url});return {title:x.title,url:x.url,text:String(x.content||'').slice(0,900)}});
 }
@@ -613,14 +613,23 @@ Alerts: ${JSON.stringify(store.get('alerts',[]))}`;
 }
 let history=[],asking=false;
 function bubble(cls,text){const d=document.createElement('div');d.className='msg '+cls;d.textContent=text;$('chat').appendChild(d);d.scrollIntoView({block:'nearest'});return d}
+let model=null;
 async function gemini(contents){
-  let err;
-  for(const m of MODELS){
-    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':store.get('aikey','')},body:JSON.stringify({systemInstruction:{parts:[{text:context()}]},tools:TOOLS,contents})});
-    const j=await r.json();
-    if(r.ok&&j.candidates&&j.candidates[0].content)return j.candidates[0].content;
-    err=(j.error&&j.error.message)||'לא התקבלה תשובה';
-    if(r.status!==404&&r.status!==429&&r.status!==503)break;
+  let err='';
+  for(const m of model?[model]:MODELS){
+    for(const think of [true,false]){
+      try{
+        const body={systemInstruction:{parts:[{text:context()}]},tools:TOOLS,contents};
+        if(think)body.generationConfig={thinkingConfig:{thinkingLevel:'low'}};
+        const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`,{method:'POST',signal:AbortSignal.timeout(25000),headers:{'Content-Type':'application/json','x-goog-api-key':store.get('aikey','')},body:JSON.stringify(body)});
+        const j=await r.json();
+        if(r.ok&&j.candidates&&j.candidates[0].content){model=m;return j.candidates[0].content}
+        err=(j.error&&j.error.message)||'לא התקבלה תשובה';
+        if(think&&r.status===400&&/thinking/i.test(err))continue;
+        if(![404,429,500,503].includes(r.status)&&r.ok===false)throw Object.assign(new Error(err),{fatal:true});
+      }catch(e){if(e.fatal)throw e;err=e.name==='TimeoutError'?'Google לא ענה תוך 25 שניות':e.message}
+      break;
+    }
   }
   throw new Error(err);
 }
@@ -629,18 +638,21 @@ async function ask(q){
   if(!store.get('aikey','')){bubble('bot','קודם צריך להדביק מפתח Gemini למעלה.');return}
   asking=true;bubble('me',q);const w=bubble('bot thinking','חושב...');
   const turn=[...history,{role:'user',parts:[{text:q}]}],done=[];
+  model=null;let sec=0,label='חושב';const tick=setInterval(()=>{sec++;w.textContent=label+'... '+sec+' שניות'},1000);
   try{
     sources=[];
     for(let i=0;i<8;i++){
       const c=await gemini(turn);turn.push(c);
       const calls=(c.parts||[]).filter(p=>p.functionCall);
-      if(!calls.length){w.textContent=(c.parts||[]).filter(p=>p.text&&!p.thought).map(p=>p.text).join('')||'בוצע.';history=turn.slice(-40);while(history.length&&!(history[0].role==='user'&&history[0].parts[0].text))history.shift();
+      if(!calls.length){clearInterval(tick);w.textContent=(c.parts||[]).filter(p=>p.text&&!p.thought).map(p=>p.text).join('')||'בוצע.';history=turn.slice(-40);while(history.length&&!(history[0].role==='user'&&history[0].parts[0].text))history.shift();
         if(sources.length){const d=document.createElement('div');d.innerHTML='<p class="mu">מקורות שנבדקו:</p>';sources.slice(0,6).forEach(x=>{const l=document.createElement('a');l.href=x.url;l.target='_blank';l.rel='noopener';l.textContent=x.title;l.style.display='block';d.appendChild(l)});w.appendChild(d)}break}
-      const parts=[];for(const p of calls){const f=p.functionCall;w.textContent=f.name==='search_research'?'מחפש במחקרים...':'מחשב...';const out=await run(f.name,f.args||{});done.push(f.name);parts.push({functionResponse:{name:f.name,id:f.id,response:{result:out}}})}turn.push({role:'user',parts});w.textContent='חושב...';
+      const parts=[];for(const p of calls){const f=p.functionCall;label=f.name==='search_research'?'מחפש במחקרים':'מחשב';const out=await run(f.name,f.args||{});done.push(f.name);parts.push({functionResponse:{name:f.name,id:f.id,response:{result:out}}})}turn.push({role:'user',parts});label='מנסח תשובה';
       if(i===7)w.textContent='לא הספקתי לסיים. נסה שאלה ממוקדת יותר.';
     }
-  }catch(e){w.textContent='לא הצלחתי לענות: '+e.message+(done.length?' (חלק מהפעולות כבר בוצעו, בדוק ברשימה למטה.)':'')}
-  w.classList.remove('thinking');asking=false;
+  }catch(e){clearInterval(tick);history=[];
+    const top=!demo&&scan().find(x=>x.score>=2);
+    w.textContent=(top?'בינתיים, לפי הנתונים בלבד: '+top.name+' ('+top.verdict+'). '+top.why+'. להכניס בחלקים, וזו לא הבטחה.\n\n':'')+'העוזר לא ענה: '+e.message+(done.length?' (חלק מהפעולות כבר בוצעו, בדוק ברשימה למטה.)':'')}
+  clearInterval(tick);w.classList.remove('thinking');asking=false;
 }
 $('ask').onsubmit=e=>{e.preventDefault();const q=$('q').value.trim();$('q').value='';ask(q)};
 document.querySelector('.chips').onclick=e=>{if(e.target.tagName==='BUTTON')ask(e.target.textContent)};
